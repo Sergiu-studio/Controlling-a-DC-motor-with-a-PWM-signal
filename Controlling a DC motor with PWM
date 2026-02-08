@@ -1,0 +1,206 @@
+#include <htc.h>
+#define _XTAL_FREQ 4000000
+
+__CONFIG(FOSC_HS & WDTE_OFF & PWRTE_ON & BOREN_ON & LVP_OFF);
+
+// prescaler TMR2 = 1:16
+// Tstep = 4*Tosc*presc = 16us
+//==============================================
+#define PR2_0_5ms  30 // 0.5ms  -> PR2 =˜30  (aprox 0.496ms)
+#define PR2_0_8ms  49 // 0.8ms  -> PR2 = 49  (exact 0.8ms)
+
+#define BUTON RB0 // Buton pe RB0 (cu pull-up la VDD si buton la GND)
+				  // => neapasat = 1, apasat = 0 (active LOW)
+
+void Set_Period_0_5ms(void);
+void Set_Period_0_8ms(void);
+void init_MCU(void);
+
+// ATENTIE: acum functia asta PORNESTE conversia (non-blocking)
+void Read_ADC_10biti(unsigned char channel);
+
+void PWM_SetDuty_FromADC(unsigned int adc10);
+
+
+// Variabile globale ADC ISR
+volatile unsigned int rezultat_adc10 = 0;
+volatile unsigned char adc_ready = 0;     // 1 când avem o valoare noua
+volatile unsigned char adc_busy  = 0;     // 1 cât timp conversia e în desfasurare
+
+volatile unsigned char mode = 0; // Variabila globala pentru toggle perioada
+								// 0 -> 0.5ms, 1 -> 0.8ms
+
+
+void interrupt my_fct(void) // ISR - întreruperi
+{
+    // ADC interrupt
+    if (ADIE && ADIF)
+    {
+        // Citeste rezultatul (ADFM=1 aliniere spre dreapta)
+        rezultat_adc10 = (((unsigned int)ADRESH) << 8) | ADRESL;`
+
+        adc_ready = 1;
+        adc_busy  = 0;
+
+        ADIF = 0;   // clear flag
+    }
+}
+
+void main(void)
+{
+    init_MCU();
+
+    // porneste prima conversie
+    Read_ADC_10biti(0);   // argument AN0
+
+    unsigned char btn_stabil = 1;       // starea stabila(fara bounce) (pull-up => 1) am setat valoarea stabila pe 1
+    unsigned char btn_ultimul_citit = 1;    // ultima citire "bruta"
+    unsigned char debounce_counter = 0;           // contor 0..15 (ms)
+
+    while(1)
+    {
+    
+        {
+            unsigned char curent = BUTON; // 1=neapasat, 0=apasat (ACTIVE LOW), initial 1 
+
+            if (curent != btn_ultimul_citit)// daca starea butonului s-a schimbat fata de ultima stare citita(bruta)
+											//atunci ultima stare citita este starea butonului( restart)
+											// ne asiguram ca nu avem un bounce (1-0-1-0) la apasare
+											// pt ca se poate sa apas butonul( ACTIVE LOW in starea 0), 
+											// iar din cauza bounce-ului(intr-un timp de n ms), ultima valoare citita sa fie 1
+											
+            {
+                btn_ultimul_citit = curent;
+                debounce_counter = 0; // tocmai din aceasta cauza setez counter-ul la 0
+            }
+            else // daca prin apasarea butonului ultima valoare citita este chiar cea corecta
+            {
+                if (debounce_counter < 15)
+                    debounce_counter++; // atunci incrementez contorul
+										// eu ma asigur ca am 15 ms de stabilitate, dupa care confirm starea butonului
+                else
+                {
+                    if (curent != btn_stabil)
+                    {
+                        // tranzitie confirmata
+                        if (btn_stabil == 1 && curent == 0)
+                            mode ^= 1;      // toggle la apasare
+
+                        btn_stabil = curent;// le-am egalat pt ca la urmatoarele iteratii sa nu se mai detecteze aceeasi stare
+                    }
+                }
+            }
+
+            if (mode)  // aplica perioada in functie de mode
+                Set_Period_0_8ms();
+            else
+                Set_Period_0_5ms();
+        }
+     
+
+         //  Daca avem ADC nou -> update duty
+        
+        if(adc_ready)
+        {
+            unsigned int adc_nou;
+
+            di(); // dezactiveaza intreruperea
+            adc_nou = rezultat_adc10;
+            adc_ready = 0;
+            ei(); // activeaza intreruperea
+
+            PWM_SetDuty_FromADC(adc_nou);
+        }
+
+      
+        //  Porneste urmatoarea conversie daca nu e în curs
+        if(!adc_busy)
+        {
+            Read_ADC_10biti(0);   // AN0
+        }
+
+        __delay_ms(1);
+    }
+}
+
+void init_MCU(void) // Initializare MCU: I/O + ADC + PWM(CCP1) + Timer2 + Interrupts
+{
+    TRISA0 = 1;     // RA0/AN0 input (potentiometru)
+    TRISB0 = 1;     // RB0 input (buton)
+    TRISC2 = 0;     // RC2/CCP1 output (PWM)
+
+    ANSEL  = 0b00000001; // AN0 analogic
+    ANSELH = 0b00000000; // restul pinilor digitali
+
+    ADCON1 = 0b10000000; // ADFM=1(formatare spre dreapta), VCFG1=0, VCFG0=0 referinta voltaj [0,5V]
+
+    
+    ADCON0 = 0b10000001; // ADCS1=1, ADCS0=0 (Sursa clock -Fosc/32), CHS<3...0> =0000 (canalul -AN0), 
+						 //GO/nDONE=0, ADON=1(activare modul ADC
+
+    
+    CCP1CON = 0b00001100;    // PWM- registrul CCP1
+							//	P1M1,P1M0 - pini output  RC2-00
+							//DC1B1,DC1B0 - pini LSB duty-cycle
+							//CCPM<3..0> 11xx - pt PWM
+							
+							
+    T2CON = 0b00000110;// Timer2
+						//TOUTPS <3...0>=0000 postscaller 1:1
+						//TMR2 - ON
+						//T2CKPS <1,0>=1x pt 16:1 prescaller
+
+    PR2 = PR2_0_5ms;
+
+    CCPR1L = 0;
+    CCP1CON &= 0b11001111; // duty initial 0,
+						   // CCP1CON= 0b00001100
+						
+
+  
+    ADIF = 0;      
+	ADIE = 1;       
+    PEIE = 1;     
+    GIE  = 1;     
+}
+
+void Set_Period_0_5ms(void)
+{
+    PR2 = PR2_0_5ms;
+}
+
+void Set_Period_0_8ms(void)
+{
+    PR2 = PR2_0_8ms;
+}
+
+void Read_ADC_10biti(unsigned char channel)
+{
+    // select channel
+    ADCON0 &= 0b11000101; //ADCON0= 0b10000001
+    ADCON0 |= channel ; //ADCON0= 0b10000001
+					//   masca |: 0b00000000
+
+    __delay_us(30);      // timp de achizitie 
+
+    adc_busy = 1;
+    GO_nDONE = 1;        // start conversie; ISR va citi rezultatul
+}
+
+
+
+// Duty max = 4*(PR2+1)-1  (datasheet)
+void PWM_SetDuty_FromADC(unsigned int adc10)
+{
+    unsigned int maxDuty;
+    unsigned long scaled;
+
+    maxDuty = (unsigned int)(4u * ((unsigned int)PR2 + 1u) - 1u);
+    scaled = ((unsigned long)adc10 * (unsigned long)maxDuty) / 1023ul;
+
+    // CCPR1L = [9:2], CCP1CON<5:4> = [1:0]
+    CCPR1L = (unsigned char)(scaled >> 2);
+
+    CCP1CON &= 0b11001111;
+    CCP1CON |= (unsigned char)((scaled & 0x03) << 4);
+}
